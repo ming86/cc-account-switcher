@@ -122,18 +122,27 @@ write_json() {
     chmod 600 "$file"
 }
 
-# Check Bash version (4.4+ required)
+# Check Bash version (4.4+ recommended)
 check_bash_version() {
     local version
     version=$(bash --version | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1)
     if ! awk -v ver="$version" 'BEGIN { exit (ver >= 4.4 ? 0 : 1) }'; then
-        echo "Error: Bash 4.4+ required (found $version)"
-        exit 1
+        echo "Warning: Bash 4.4+ recommended (found $version)"
+        echo "This script may work with earlier versions, but compatibility is not guaranteed."
+        echo -n "Continue anyway? [y/N] "
+        read -r response
+        if [[ "$response" != "y" && "$response" != "Y" ]]; then
+            exit 0
+        fi
     fi
 }
 
 # Check dependencies
 check_dependencies() {
+    local platform
+    platform=$(detect_platform)
+
+    # Common dependencies
     for cmd in jq; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             echo "Error: Required command '$cmd' not found"
@@ -141,13 +150,41 @@ check_dependencies() {
             exit 1
         fi
     done
+
+    # Linux-specific: libsecret required
+    if [[ "$platform" == "linux" ]]; then
+        if ! command -v secret-tool >/dev/null 2>&1; then
+            echo "Error: secret-tool not found (required for Linux)"
+            echo "Install with: sudo apt install libsecret-tools"
+            echo "Or: sudo yum install libsecret-tools"
+            exit 1
+        fi
+    fi
+
+    # WSL-specific: PowerShell required (should be available by default)
+    if [[ "$platform" == "wsl" ]]; then
+        if ! command -v powershell.exe >/dev/null 2>&1; then
+            echo "Error: PowerShell not accessible from WSL"
+            echo "Ensure Windows is properly configured and /mnt/c is mounted"
+            exit 1
+        fi
+    fi
 }
 
 # Setup backup directories
 setup_directories() {
-    mkdir -p "$BACKUP_DIR"/{configs,credentials}
+    local platform
+    platform=$(detect_platform)
+
+    mkdir -p "$BACKUP_DIR/configs"
     chmod 700 "$BACKUP_DIR"
-    chmod 700 "$BACKUP_DIR"/{configs,credentials}
+    chmod 700 "$BACKUP_DIR/configs"
+
+    # Only create credentials directory for macOS (not used on Linux/WSL anymore)
+    if [[ "$platform" == "macos" ]]; then
+        mkdir -p "$BACKUP_DIR/credentials"
+        chmod 700 "$BACKUP_DIR/credentials"
+    fi
 }
 
 # Claude Code process detection (Node.js app)
@@ -160,15 +197,36 @@ wait_for_claude_close() {
     if ! is_claude_running; then
         return 0
     fi
-    
-    echo "Claude Code is running. Please close it first."
-    echo "Waiting for Claude Code to close..."
-    
+
+    # Display informative header with visual separator
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "  Claude Code is currently running"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo "To safely switch accounts and avoid credential conflicts,"
+    echo "all Claude Code instances must be closed first."
+    echo ""
+    echo "This script will wait here until you close all instances."
+    echo "Once closed, the account switch will automatically proceed."
+    echo ""
+    echo "Please close all Claude Code windows now..."
+    echo ""
+
+    # Animated waiting indicator
+    local spinner=( '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏' )
+    local i=0
+
     while is_claude_running; do
-        sleep 1
+        printf "  Waiting for Claude Code to close... ${spinner[$((i % ${#spinner[@]}))]}\r"
+        i=$((i + 1))
+        sleep 0.5
     done
-    
-    echo "Claude Code closed. Continuing..."
+
+    # Clear the spinner line and show success
+    printf "\r%s\n" "  $(printf '%.0s ' {1..50})"
+    echo "  ✓ All Claude Code instances closed. Proceeding with account switch..."
+    echo ""
 }
 
 # Get current account info from .claude.json
@@ -188,23 +246,84 @@ get_current_account() {
     echo "${email:-none}"
 }
 
+# Linux credential read implementation (using libsecret)
+linux_read_credentials() {
+    secret-tool lookup service "claude-code" type "active-credentials" 2>/dev/null || echo ""
+}
+
+# WSL credential read implementation (using Windows DPAPI)
+wsl_read_credentials() {
+    local cred_file='$env:USERPROFILE\.claude-switch\active-credentials.txt'
+
+    powershell.exe -NoProfile -Command "
+        if (Test-Path '$cred_file') {
+            try {
+                \$secure = Get-Content '$cred_file' | ConvertTo-SecureString -ErrorAction Stop
+                \$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR(\$secure)
+                [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(\$bstr)
+            } catch {
+                Write-Error 'Failed to decrypt credentials'
+                exit 1
+            }
+        } else {
+            ''
+        }
+    " 2>/dev/null || echo ""
+}
+
 # Read credentials based on platform
 read_credentials() {
     local platform
     platform=$(detect_platform)
-    
+
     case "$platform" in
         macos)
             security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null || echo ""
             ;;
-        linux|wsl)
-            if [[ -f "$HOME/.claude/.credentials.json" ]]; then
-                cat "$HOME/.claude/.credentials.json"
-            else
-                echo ""
-            fi
+        linux)
+            linux_read_credentials
+            ;;
+        wsl)
+            wsl_read_credentials
             ;;
     esac
+}
+
+# Linux credential write implementation (using libsecret)
+linux_write_credentials() {
+    local credentials="$1"
+    printf '%s' "$credentials" | secret-tool store \
+        --label="Claude Code Active Credentials" \
+        service "claude-code" \
+        type "active-credentials" || {
+        echo "Error: Failed to store credentials in secret service"
+        exit 1
+    }
+}
+
+# WSL credential write implementation (using Windows DPAPI)
+wsl_write_credentials() {
+    local credentials="$1"
+
+    # Ensure directory exists in Windows profile
+    powershell.exe -NoProfile -Command "
+        \$dir = Join-Path \$env:USERPROFILE '.claude-switch'
+        if (-not (Test-Path \$dir)) {
+            New-Item -ItemType Directory -Path \$dir -Force | Out-Null
+        }
+    " || {
+        echo "Error: Failed to create credential directory in Windows"
+        exit 1
+    }
+
+    # Store encrypted credential
+    local cred_file='$env:USERPROFILE\.claude-switch\active-credentials.txt'
+    printf '%s' "$credentials" | powershell.exe -NoProfile -Command "
+        \$input | ConvertTo-SecureString -AsPlainText -Force | ConvertFrom-SecureString | Out-File -FilePath '$cred_file' -Encoding UTF8
+    " || {
+        echo "Error: Failed to store credentials in Windows"
+        exit 1
+    }
 }
 
 # Write credentials based on platform
@@ -212,17 +331,50 @@ write_credentials() {
     local credentials="$1"
     local platform
     platform=$(detect_platform)
-    
+
     case "$platform" in
         macos)
             security add-generic-password -U -s "Claude Code-credentials" -a "$USER" -w "$credentials" 2>/dev/null
             ;;
-        linux|wsl)
-            mkdir -p "$HOME/.claude"
-            printf '%s' "$credentials" > "$HOME/.claude/.credentials.json"
-            chmod 600 "$HOME/.claude/.credentials.json"
+        linux)
+            linux_write_credentials "$credentials"
+            ;;
+        wsl)
+            wsl_write_credentials "$credentials"
             ;;
     esac
+}
+
+# Linux account credential read implementation (using libsecret)
+linux_read_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    secret-tool lookup \
+        service "claude-code" \
+        account "$account_num" \
+        email "$email" 2>/dev/null || echo ""
+}
+
+# WSL account credential read implementation (using Windows DPAPI)
+wsl_read_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    local safe_email="${email//[@.]/-}"  # Sanitize email for filename
+    local cred_file='$env:USERPROFILE\.claude-switch\account-'${account_num}'-'${safe_email}'.txt'
+
+    powershell.exe -NoProfile -Command "
+        if (Test-Path '$cred_file') {
+            try {
+                \$secure = Get-Content '$cred_file' | ConvertTo-SecureString -ErrorAction Stop
+                \$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR(\$secure)
+                [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(\$bstr)
+            } catch {
+                ''
+            }
+        } else {
+            ''
+        }
+    " 2>/dev/null || echo ""
 }
 
 # Read account credentials from backup
@@ -231,20 +383,61 @@ read_account_credentials() {
     local email="$2"
     local platform
     platform=$(detect_platform)
-    
+
     case "$platform" in
         macos)
             security find-generic-password -s "Claude Code-Account-${account_num}-${email}" -w 2>/dev/null || echo ""
             ;;
-        linux|wsl)
-            local cred_file="$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
-            if [[ -f "$cred_file" ]]; then
-                cat "$cred_file"
-            else
-                echo ""
-            fi
+        linux)
+            linux_read_account_credentials "$account_num" "$email"
+            ;;
+        wsl)
+            wsl_read_account_credentials "$account_num" "$email"
             ;;
     esac
+}
+
+# Linux account credential write implementation (using libsecret)
+linux_write_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    local credentials="$3"
+    printf '%s' "$credentials" | secret-tool store \
+        --label="Claude Code Account $account_num ($email)" \
+        service "claude-code" \
+        account "$account_num" \
+        email "$email" || {
+        echo "Error: Failed to store account credentials in secret service"
+        exit 1
+    }
+}
+
+# WSL account credential write implementation (using Windows DPAPI)
+wsl_write_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    local credentials="$3"
+    local safe_email="${email//[@.]/-}"  # Sanitize email for filename
+
+    # Ensure directory exists
+    powershell.exe -NoProfile -Command "
+        \$dir = Join-Path \$env:USERPROFILE '.claude-switch'
+        if (-not (Test-Path \$dir)) {
+            New-Item -ItemType Directory -Path \$dir -Force | Out-Null
+        }
+    " || {
+        echo "Error: Failed to create credential directory"
+        exit 1
+    }
+
+    # Store encrypted credential
+    local cred_file='$env:USERPROFILE\.claude-switch\account-'${account_num}'-'${safe_email}'.txt'
+    printf '%s' "$credentials" | powershell.exe -NoProfile -Command "
+        \$input | ConvertTo-SecureString -AsPlainText -Force | ConvertFrom-SecureString | Out-File -FilePath '$cred_file' -Encoding UTF8
+    " || {
+        echo "Error: Failed to store account credentials"
+        exit 1
+    }
 }
 
 # Write account credentials to backup
@@ -254,17 +447,42 @@ write_account_credentials() {
     local credentials="$3"
     local platform
     platform=$(detect_platform)
-    
+
     case "$platform" in
         macos)
             security add-generic-password -U -s "Claude Code-Account-${account_num}-${email}" -a "$USER" -w "$credentials" 2>/dev/null
             ;;
-        linux|wsl)
-            local cred_file="$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
-            printf '%s' "$credentials" > "$cred_file"
-            chmod 600 "$cred_file"
+        linux)
+            linux_write_account_credentials "$account_num" "$email" "$credentials"
+            ;;
+        wsl)
+            wsl_write_account_credentials "$account_num" "$email" "$credentials"
             ;;
     esac
+}
+
+# Delete Linux credentials from libsecret
+linux_delete_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    secret-tool clear \
+        service "claude-code" \
+        account "$account_num" \
+        email "$email" 2>/dev/null || true
+}
+
+# Delete WSL credentials from Windows
+wsl_delete_account_credentials() {
+    local account_num="$1"
+    local email="$2"
+    local safe_email="${email//[@.]/-}"
+    local cred_file='$env:USERPROFILE\.claude-switch\account-'${account_num}'-'${safe_email}'.txt'
+
+    powershell.exe -NoProfile -Command "
+        if (Test-Path '$cred_file') {
+            Remove-Item -Path '$cred_file' -Force
+        }
+    " 2>/dev/null || true
 }
 
 # Read account config from backup
@@ -449,8 +667,11 @@ cmd_remove_account() {
         macos)
             security delete-generic-password -s "Claude Code-Account-${account_num}-${email}" 2>/dev/null || true
             ;;
-        linux|wsl)
-            rm -f "$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
+        linux)
+            linux_delete_account_credentials "$account_num" "$email"
+            ;;
+        wsl)
+            wsl_delete_account_credentials "$account_num" "$email"
             ;;
     esac
     rm -f "$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json"
@@ -522,6 +743,17 @@ cmd_list() {
 
 # Switch to next account
 cmd_switch() {
+    # Validate no arguments provided
+    if [[ $# -gt 0 ]]; then
+        echo "Error: --switch does not accept arguments"
+        echo "To switch to a specific account, use: $0 --switch-to <account_number|email>"
+        echo ""
+        echo "Examples:"
+        echo "  $0 --switch-to 1"
+        echo "  $0 --switch-to user@example.com"
+        exit 1
+    fi
+
     if [[ ! -f "$SEQUENCE_FILE" ]]; then
         echo "Error: No accounts are managed yet"
         exit 1
@@ -545,8 +777,8 @@ cmd_switch() {
         echo "Please run './ccswitch.sh --switch' again to switch to the next account."
         exit 0
     fi
-    
-    # wait_for_claude_close
+
+    wait_for_claude_close
     
     local active_account sequence
     active_account=$(jq -r '.activeAccountNumber' "$SEQUENCE_FILE")
@@ -606,8 +838,8 @@ cmd_switch_to() {
         echo "Error: Account-$target_account does not exist"
         exit 1
     fi
-    
-    # wait_for_claude_close
+
+    wait_for_claude_close
     perform_switch "$target_account"
 }
 
@@ -724,7 +956,8 @@ main() {
             cmd_list
             ;;
         --switch)
-            cmd_switch
+            shift
+            cmd_switch "$@"
             ;;
         --switch-to)
             shift
