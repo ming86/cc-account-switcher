@@ -1,0 +1,17 @@
+{
+  "activeAccountNumber": 1,
+  "lastUpdated": "2025-06-01T12:00:00Z",
+  "sequence": [1, 2],
+  "accounts": {
+    "1": {
+      "email": "user1@example.com",
+      "uuid": "uuid-abcd-1234-efgh-5678",
+      "added": "2025-05-01T10:00:00Z"
+    },
+    "2": {
+      "email": "user2@example.com",
+      "uuid": "uuid-ijkl-5678-mnop-9012",
+      "added": "2025-05-15T14:00:00Z"
+    }
+  }
+}

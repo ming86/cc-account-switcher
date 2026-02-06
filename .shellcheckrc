@@ -1,0 +1,5 @@
+shell=bash
+# We use extended globbing
+enable=all
+# Silence SC2034 for intentionally unused cache variables
+# (they are set in one function and read in another)
