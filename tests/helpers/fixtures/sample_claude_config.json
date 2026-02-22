@@ -1,0 +1,8 @@
+{
+  "oauthAccount": {
+    "emailAddress": "user1@example.com",
+    "accountUuid": "uuid-abcd-1234-efgh-5678",
+    "organizationName": "Example Org",
+    "organizationUuid": "org-uuid-1234"
+  }
+}
